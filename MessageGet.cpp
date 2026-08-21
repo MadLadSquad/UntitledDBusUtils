@@ -13,12 +13,12 @@ void UDBus::Message::setupContainer(UDBus::Iterator& it) noexcept
     bInitialGet = false;
 }
 
-void UDBus::Message::endContainer(const bool bWasInitial) noexcept
+void UDBus::Message::endContainer() noexcept
 {
+    // The initial layer recurses into the iterator that handleMessage already pushed, so it has no iterator of its
+    // own to pop. Every deeper layer pushed one in setupContainer and pops it here.
     if (!bInitialGet)
         iteratorStack.pop_back();
-    else if (bWasInitial)
-        bInitialGet = true;
 }
 
 UDBus::Variant& UDBus::makeVariant(UDBus::Variant&& v) noexcept
@@ -39,14 +39,14 @@ UDBus::BumpType& UDBus::bump() noexcept
     return i;
 }
 
-UDBus::MessageGetResult UDBus::Message::handleVariants(UDBus::Iterator& current, const UDBus::Variant& data) noexcept
+UDBus::MessageGetResult UDBus::Message::handleVariants(UDBus::Iterator& current, UDBus::Variant& data) noexcept
 {
     if (current.get_arg_type() != DBUS_TYPE_VARIANT)
         return RESULT_INVALID_VARIANT_TYPE;
 
     setupContainer(current);
-    if (!data.parse(*this, iteratorStack.back(), const_cast<void**>(&data.data), userPointer))
+    if (!data.parse(*this, iteratorStack.back(), &data.data, userPointer))
         return RESULT_INVALID_VARIANT_PARSING;
-    endContainer(bInitialGet);
+    endContainer();
     return RESULT_SUCCESS;
 }

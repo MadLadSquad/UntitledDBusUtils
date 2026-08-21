@@ -17,8 +17,9 @@
 #pragma once
 #include "DBusUtilsMeta.hpp"
 #include <stack>
-
-#define UDBUS_GET_MESSAGE(x) *(x).getMessagePointer()
+#include <deque>
+#include <cstdint>
+#include <cstring>
 
 namespace UDBus
 {
@@ -93,8 +94,10 @@ namespace UDBus
          * @param message - A reference to the message to be used on the iterator
          * @param it - A reference to the sub-iterator. Can be null if only trying to get basic data
          * @param bInit - Whether to initialise the iterator, this should only be done on the iterator layer
+         * @return false only when bInit was requested and the message carries no arguments at all, in which case
+         * the iterator is left uninitialised and must not be read from. Always true otherwise.
          */
-        void setGet(Message& message, Iterator* it, bool bInit) noexcept;
+        bool setGet(Message& message, Iterator* it, bool bInit) noexcept;
 
         operator DBusMessageIter*() noexcept;
 
@@ -108,7 +111,9 @@ namespace UDBus
         bool has_next() noexcept;
         bool next() noexcept;
 
-        char* get_signature() noexcept;
+        // CAUTION: unlike Message::get_signature, the returned string is heap-allocated by dbus-1 and must be
+        // released by the caller using dbus_free()
+        [[nodiscard]] char* get_signature() noexcept;
         int get_arg_type() noexcept;
         int get_element_type() noexcept;
 
@@ -156,7 +161,22 @@ namespace UDBus
     public:
         MessageBuilder() noexcept = default;
         explicit MessageBuilder(Message& msg) noexcept;
+
+        // Every deferred AppendNode event captures this builder by pointer, and nodeStack stores pointers into the
+        // node tree that lives inside it. A copy would therefore run its events against the original builder, and a
+        // move would leave them pointing at a dead one, so neither is allowed.
+        MessageBuilder(const MessageBuilder&) = delete;
+        MessageBuilder& operator=(const MessageBuilder&) = delete;
+        MessageBuilder(MessageBuilder&&) = delete;
+        MessageBuilder& operator=(MessageBuilder&&) = delete;
+
+        // Points the builder at a new message and drops any nodes built so far. Re-using a builder without this
+        // would replay the previous message's node tree on the next EndMessage and duplicate its contents.
         void setMessage(Message& msg) noexcept;
+
+        // Discards everything streamed so far, returning the builder to its freshly constructed state. The message
+        // the builder points at is left alone.
+        void reset() noexcept;
 
         template<typename T>
         MessageBuilder& operator<<(const T& t) noexcept
@@ -170,20 +190,25 @@ namespace UDBus
             if (nodeStack.empty())
                 nodeStack.push(&node);
 
-            // To make string handling more robust we store all strings in our own custom temporary string array.
-            // This allows for the pushing of temporary strings, reduces bugs related to lifetimes, and it makes the
-            // underlying string handling logic significantly easier compared to other approaches.
-            //
-            // Due to pointer invalidation during the construction of the message we pass the index of the temporary
-            // string, instead of a pointer. This is then cast back into the index in the callback function of the
-            // appendGenericBasic function.
+            // Appends are deferred until EndMessage, so nothing streamed here may be referenced by address: the
+            // caller's object is very often a temporary that is long gone by the time the event runs. Every value is
+            // instead copied into the event that appends it, which owns it until the tree is reset or destroyed. The
+            // address handed to dbus is only ever formed inside the event, so growing the tree in the meantime
+            // cannot invalidate it, no matter how the nodes move around.
             if constexpr (Tag<T>::TypeString == DBUS_TYPE_STRING)
-            {
-                tempStrings.push_back(t);
-                appendGenericBasic(DBUS_TYPE_STRING, (void*)(tempStrings.size() - 1));
-            }
+                appendStringBasic(t != nullptr ? t : "");
             else
-                appendGenericBasic(Tag<T>::TypeString, (void*)&t);
+            {
+                // Every basic dbus type fits in 8 bytes, so the value travels by value and the event needs no
+                // storage of its own. It rides inside a uint64_t rather than a byte array because dbus reads it
+                // back through a DBusBasicValue, which is a union over uint64_t and double: the bytes have to be
+                // 8 byte aligned, and only a type whose own alignment says so keeps that promise once the lambda
+                // captures it.
+                static_assert(sizeof(T) <= sizeof(std::uint64_t), "Basic dbus types are at most 8 bytes wide");
+                std::uint64_t bytes = 0;
+                std::memcpy(&bytes, &t, sizeof(T));
+                appendGenericBasic(Tag<T>::TypeString, bytes);
+            }
             return *this;
         }
 
@@ -193,32 +218,52 @@ namespace UDBus
             if (nodeStack.empty())
                 nodeStack.push(&node);
 
-            // We have to pass a triple char pointer to dbus if we want to pass arrays of strings. Therefore, we check
-            // for the type and if we have a string we do cast magic to get the char***. You don't want to even know how
-            // previous revisions of that handled this. Here for some fun:
-            // https://github.com/MadLadSquad/UntitledDBusUtils/blob/90b4afc2e66bb28a72c211f165c58c8f2687bc88/DBusUtils.hpp#L269
             if constexpr (Tag<T>::TypeString == DBUS_TYPE_STRING)
             {
-                const auto f = (void**)t.data();
-                appendArrayBasic(Tag<T>::TypeString, (void*)f, t.size(), sizeof(T));
+                // We have to pass a triple char pointer to dbus if we want to pass arrays of strings, and the
+                // caller's vector already is the char** we need, so it is handed over as is. You don't want to even
+                // know how previous revisions of that handled this. Here for some fun:
+                // https://github.com/MadLadSquad/UntitledDBusUtils/blob/90b4afc2e66bb28a72c211f165c58c8f2687bc88/DBusUtils.hpp#L269
+                //
+                // Unlike the single value overload, this one borrows rather than copies. A table of string pointers
+                // is not something that realistically shows up as a temporary, so the vector and the strings it
+                // points at simply have to still be alive when EndMessage runs.
+                appendStringArray(t.data(), t.size());
             }
             else
-                appendArrayBasic(Tag<T>::TypeString, (void*)t.data(), t.size(), sizeof(T));
+            {
+                // As with the single value overload the elements cannot be referenced by address, because they are
+                // only appended once EndMessage runs, by which point the caller's vector may be gone. They are
+                // moved into the event that appends them instead.
+                std::vector<char> bytes(t.size() * sizeof(T));
+                if (!t.empty())
+                    std::memcpy(bytes.data(), t.data(), bytes.size());
+                appendArrayBasic(Tag<T>::TypeString, std::move(bytes), t.size(), sizeof(T));
+            }
             return *this;
         }
 
     private:
         Message* message = nullptr;
 
-        void appendGenericBasic(char type, void* data) const noexcept;
-        void appendArrayBasic(char type, void* data, size_t n, size_t size) const noexcept;
+        // Each of these builds the event that performs the append and hands it to pushEvent, taking its value by
+        // value so that it can be moved into the event's captures and outlive the caller's copy.
+        void appendGenericBasic(char type, std::uint64_t data) const noexcept;
+        void appendStringBasic(std::string str) const noexcept;
+        void appendArrayBasic(char type, std::vector<char> data, size_t n, size_t size) const noexcept;
+
+        // The odd one out: strings is the caller's own table of pointers, borrowed rather than owned, so it has to
+        // outlive EndMessage. See the comment at the call site.
+        void appendStringArray(const void* strings, size_t n) const noexcept;
+
+        // Shared tail of both array appends. elements points at n values of type, size bytes apart, and is only
+        // ever formed inside an event, once whatever owns those values has settled.
+        void appendArrayElements(char type, const char* elements, size_t n, size_t size) const noexcept;
 
         void appendStructureEvent(char type, const char* containedSignature) const noexcept;
 
         void closeContainers() const noexcept;
         void endStructure() noexcept;
-
-        std::vector<std::string> tempStrings{};
 
         struct AppendNode
         {
@@ -228,6 +273,10 @@ namespace UDBus
             std::string innerSignature{};
             bool bIgnore = false;
         };
+
+        // Files a finished append event, either as a node of the tree when a container is open or by running it
+        // immediately at the root, where there is nothing left to defer it for.
+        void pushEvent(std::function<void(AppendNode&)> f, const char* signature) const noexcept;
 
         static void sendMessage(AppendNode& node) noexcept;
         static void getSignature(AppendNode& node, std::string& signature) noexcept;
@@ -328,11 +377,36 @@ namespace UDBus
         [[nodiscard]] const char* get_error_name() const noexcept;
         udbus_bool_t set_error_name(const char* name) const noexcept;
 
+        [[nodiscard]] const char* get_interface() const noexcept;
+        [[nodiscard]] udbus_bool_t has_interface(const char* interface) const noexcept;
+        [[nodiscard]] udbus_bool_t set_interface(const char* interface) const noexcept;
+
+        [[nodiscard]] const char* get_member() const noexcept;
+        [[nodiscard]] udbus_bool_t has_member(const char* member) const noexcept;
+        [[nodiscard]] udbus_bool_t set_member(const char* member) const noexcept;
+
+        [[nodiscard]] const char* get_path() const noexcept;
+        [[nodiscard]] udbus_bool_t has_path(const char* path) const noexcept;
+        [[nodiscard]] udbus_bool_t set_path(const char* object_path) const noexcept;
+
+        [[nodiscard]] const char* get_sender() const noexcept;
+        [[nodiscard]] udbus_bool_t has_sender(const char* sender) const noexcept;
+        [[nodiscard]] udbus_bool_t set_sender(const char* sender) const noexcept;
+
+        [[nodiscard]] const char* get_destination() const noexcept;
+        [[nodiscard]] udbus_bool_t set_destination(const char* destination) const noexcept;
+
+        // The returned string is owned by the message and is valid until the message is destroyed. Do NOT free it.
+        // Note that the similarly named Iterator::get_signature does return a string that must be freed.
+        [[nodiscard]] const char* get_signature() const noexcept;
+        [[nodiscard]] udbus_bool_t has_signature(const char* signature) const noexcept;
+
+        void set_no_reply(dbus_bool_t no_reply) const noexcept;
+        [[nodiscard]] udbus_bool_t get_no_reply() const noexcept;
+
         // Use this to pass to function arguments
         [[nodiscard]] DBusMessage* get() const noexcept;
 
-        // Use this to assign to a function returning a raw dbus message pointer. It's preferred to use the
-        // "UDBUS_GET_MESSAGE" macro, as it will make your code more concise and less syntax heavy
         DBusMessage** getMessagePointer() noexcept;
 
         void setUserPointer(void* ptr) noexcept;
@@ -347,7 +421,18 @@ namespace UDBus
 
                 auto& latest = iteratorStack.emplace_back();
                 auto& last = iteratorStack.emplace_back();
-                latest.setGet(*this, &last, true);
+                if (!latest.setGet(*this, &last, true))
+                {
+                    // The message has no arguments at all, so there is nothing to walk. Reading the uninitialised
+                    // iterator anyway would report whichever type check happened to run first, which is why an
+                    // empty reply used to surface as RESULT_INVALID_BASIC_TYPE instead of a field count error.
+                    iteratorStack.clear();
+                    // A schema consisting of nothing but a bump or an ignore describes exactly this empty message.
+                    if constexpr (sizeof...(T2) == 0 && (std::is_same_v<T, BumpType> || std::is_same_v<T, IgnoreType>))
+                        return RESULT_SUCCESS;
+                    else
+                        return RESULT_LESS_FIELDS_THAN_REQUIRED;
+                }
             }
 
             auto result = handleMethodCallInternal(t);
@@ -373,32 +458,56 @@ namespace UDBus
         std::deque<Variant*> variantStack{};
 
         void setupContainer(Iterator& it) noexcept;
-        void endContainer(bool bWasInitial) noexcept;
+        void endContainer() noexcept;
 
         void* userPointer = nullptr;
 
-        DECLARE_TYPE_AND_STRUCT(void, allocateArrayElements, t, {
+        // Builds the fields of one element of an array or a map. Elements are default constructed by the container,
+        // so every field is allocated here rather than taken from the schema the user wrote.
+        template<IsTypeOrStruct TNode>
+        void allocateArrayElements(TNode& t) noexcept
+        {
+            using TT = std::remove_pointer_t<decltype(t.data)>;
+
+            // A ContainerVariantTemplate carries the association between a container and a Variant, and that
+            // association only exists in the object the user built with associateWithVariant. A per-element copy has
+            // no way to recover it, so it would be allocated with both of its pointers left null and crash on the
+            // first dereference in HANDLE_CONTAINER_VARIANT_TEMPLATES. Reject it at compile time instead.
+            static_assert(!is_specialisation_of<ContainerVariantTemplate, TT>::value,
+                          "A ContainerVariantTemplate cannot be a field of a struct nested inside an array or a map, "
+                          "because each element is built from scratch and cannot recover the variant it was "
+                          "associated with. Associate the container itself using associateWithVariant instead.");
+
             if constexpr (is_specialisation_of<UDBus::Struct, TT>{})
             {
                 t.data = new TT{};
-                allocateArrayElementsStruct(*t.data);
+                allocateArrayElements(*t.data);
                 t.data->bShouldBeFreed = true;
+            }
+            else if constexpr (std::is_same_v<Variant, TT>)
+            {
+                t.data = new TT{};
+                // A default constructed Variant parses nothing and would silently drop this field, so seed it from
+                // the template the enclosing container was associated with. This mirrors what routeType already
+                // does for a Variant that is itself an element of a container.
+                if (!variantStack.empty() && variantStack.back() != nullptr)
+                    *t.data = *variantStack.back();
             }
             else
                 t.data = new TT{};
 
             if (t.next() != nullptr)
                 allocateArrayElements(*t.next());
-        })
+        }
 
 #define CHECK_SUCCESS(x) auto result = x; if (result != RESULT_SUCCESS) return result
 
         template<typename TT>
-        MessageGetResult routeType(TT& t, UDBus::Iterator& it, int type, bool& bWasInitial, bool bAllocateStructs, const bool bPopVariant) noexcept
+        MessageGetResult routeType(TT& t, UDBus::Iterator& it, int type, bool bAllocateStructs, const bool bPopVariant) noexcept
         {
             if constexpr (UDBus::is_specialisation_of<UDBus::Struct, TT>{})
             {
-                CHECK_SUCCESS(handleStructType(it, type, t, bWasInitial, bAllocateStructs));
+                CHECK_SUCCESS(handleStructType(it, type, t, bAllocateStructs));
             }
             else if constexpr (std::is_same_v<Variant, TT>)
             {
@@ -416,48 +525,50 @@ namespace UDBus
             }
             else if constexpr (is_array_type<TT>)
             {
-                CHECK_SUCCESS(handleArray(it, type, t, bWasInitial));
+                CHECK_SUCCESS(handleArray(it, type, t));
             }
             else if constexpr (is_map_type<TT>)
             {
-                CHECK_SUCCESS(handleDictionaries(it, type, t, bWasInitial));
+                CHECK_SUCCESS(handleDictionaries(it, type, t));
             }
             else if constexpr (!std::is_same_v<IgnoreType, TT> && !std::is_same_v<BumpType, TT>)
             {
                 CHECK_SUCCESS(handleBasicType<TT>(it, type, &t));
             }
 
-            if constexpr (UDBus::is_specialisation_of<ContainerVariantTemplate, TT>{})
-                if (bPopVariant)
-                    variantStack.pop_back();
-
+            // Note that a ContainerVariantTemplate never reaches this function: HANDLE_CONTAINER_VARIANT_TEMPLATES
+            // always unwraps it and passes the inner type instead, so TT here is only ever that inner type. The
+            // macro pushes onto variantStack, and the matching pop lives at the end of handleMethodCallInternal,
+            // the only expansion site whose TT can actually be a ContainerVariantTemplate (in handleArray and
+            // handleDictionaries, TT is the container itself, which never is one).
             return RESULT_SUCCESS;
         }
 
-#define HANDLE_CONTAINER_VARIANT_TEMPLATES(x, itt, typee, bWasInitiall, bAllocateStructs, bPopVariant)  \
+#define HANDLE_CONTAINER_VARIANT_TEMPLATES(x, itt, typee, bAllocateStructs, bPopVariant)                \
 if constexpr (UDBus::is_specialisation_of<ContainerVariantTemplate, TT>{})                              \
 {                                                                                                       \
-    auto& p = x;                                                                                        \
     variantStack.emplace_back((x).v);                                                                   \
-    CHECK_SUCCESS(routeType(x->t, itt, typee, bWasInitiall, bAllocateStructs, bPopVariant));            \
+    CHECK_SUCCESS(routeType(x->t, itt, typee, bAllocateStructs, bPopVariant));                          \
 }                                                                                                       \
 else                                                                                                    \
 {                                                                                                       \
-    CHECK_SUCCESS(routeType(x, itt, typee, bWasInitiall, bAllocateStructs, bPopVariant));               \
+    CHECK_SUCCESS(routeType(x, itt, typee, bAllocateStructs, bPopVariant));                             \
 }
 
-        DECLARE_TYPE_AND_STRUCT(MessageGetResult, handleMethodCallInternal, t, {
+        template<IsTypeOrStruct TNode>
+        MessageGetResult handleMethodCallInternal(TNode& t) noexcept
+        {
+            using TT = std::remove_pointer_t<decltype(t.data)>;
+
             Iterator* it = &(*iteratorStack.rbegin());
-            bool bWasInitial = false;
             if (bInitialGet)
             {
-                bWasInitial = true;
                 // Element before the last element
                 it = &(*(iteratorStack.rbegin() + 1));
             }
 
             auto type = it->get_arg_type();
-            HANDLE_CONTAINER_VARIANT_TEMPLATES(*t.data, *it, type, bWasInitial, false, false)
+            HANDLE_CONTAINER_VARIANT_TEMPLATES(*t.data, *it, type, false, false)
 
             if (it->next())
             {
@@ -484,7 +595,7 @@ else                                                                            
             if constexpr (UDBus::is_specialisation_of<ContainerVariantTemplate, TT>{})
                 variantStack.pop_back();
             return RESULT_SUCCESS;
-        })
+        }
 
         template<typename T>
         MessageGetResult handleBasicType(Iterator& it, int type, void* data) noexcept
@@ -498,19 +609,19 @@ else                                                                            
         }
 
         template<typename T, typename ...T2>
-        MessageGetResult handleStructType(Iterator& it, const int type, Struct<T, T2...>& s, const bool bWasInitial, const bool bAllocateArrayElements) noexcept
+        MessageGetResult handleStructType(Iterator& it, const int type, Struct<T, T2...>& s, const bool bAllocateArrayElements) noexcept
         {
             if (type == DBUS_TYPE_STRUCT)
             {
                 setupContainer(it);
                 if (bAllocateArrayElements)
                 {
-                    allocateArrayElementsStruct(s);
+                    allocateArrayElements(s);
                     s.bIsOrigin = true;
                 }
 
-                CHECK_SUCCESS(handleMethodCallInternalStruct(s));
-                endContainer(bWasInitial);
+                CHECK_SUCCESS(handleMethodCallInternal(s));
+                endContainer();
             }
             else
                 return RESULT_INVALID_STRUCT_TYPE;
@@ -518,7 +629,7 @@ else                                                                            
         }
 
         template<typename TT>
-        MessageGetResult handleArray(Iterator& it, const int type, TT& t, const bool bWasInitial) noexcept
+        MessageGetResult handleArray(Iterator& it, const int type, TT& t) noexcept
         {
             if (type != DBUS_TYPE_ARRAY)
                 return RESULT_INVALID_ARRAY_TYPE;
@@ -527,18 +638,17 @@ else                                                                            
             {
                 auto& current = iteratorStack.back();
                 auto& el = t.emplace_back();
-                bool tmp = false;
 
-                HANDLE_CONTAINER_VARIANT_TEMPLATES(el, current, current.get_arg_type(), tmp, true, true);
+                HANDLE_CONTAINER_VARIANT_TEMPLATES(el, current, current.get_arg_type(), true, true);
 
                 current.next();
             }
-            endContainer(bWasInitial);
+            endContainer();
             return RESULT_SUCCESS;
         }
 
         template<typename TT>
-        MessageGetResult handleDictionaries(Iterator& it, const int type, TT& t, const bool bWasInitial) noexcept
+        MessageGetResult handleDictionaries(Iterator& it, const int type, TT& t) noexcept
         {
             if (type != DBUS_TYPE_ARRAY)
                 return RESULT_INVALID_DICTIONARY_TYPE;
@@ -548,32 +658,28 @@ else                                                                            
                 auto& current = iteratorStack.back();
                 setupContainer(current);
                 auto& nit = iteratorStack.back();
-                bool tmp = false;
 
                 const auto& el = t.emplace();
                 if constexpr (is_complete<Tag<typename TT::key_type>>{} && !is_array_type<typename TT::key_type>)
                 {
-                    if (!std::is_same_v<IgnoreType, TT> && !std::is_same_v<BumpType, TT>)
-                    {
-                        // Keep the C-style cast because the C++ solution requires 2 lines worth of casts to compile without issues
-                        CHECK_SUCCESS(handleBasicType<typename TT::key_type>(nit, nit.get_arg_type(), (void*)&el.first->first));
-                    }
+                    // Keep the C-style cast because the C++ solution requires 2 lines worth of casts to compile without issues
+                    CHECK_SUCCESS(handleBasicType<typename TT::key_type>(nit, nit.get_arg_type(), (void*)&el.first->first));
                 }
                 else
                     return RESULT_INVALID_DICTIONARY_KEY;
 
                 nit.next(); // Move to the value
 
-                HANDLE_CONTAINER_VARIANT_TEMPLATES(el.first->second, nit, nit.get_arg_type(), tmp, true, true);
+                HANDLE_CONTAINER_VARIANT_TEMPLATES(el.first->second, nit, nit.get_arg_type(), true, true);
 
-                endContainer(false);
+                endContainer();
                 current.next();
             }
-            endContainer(bWasInitial);
+            endContainer();
             return RESULT_SUCCESS;
         }
 
-        MessageGetResult handleVariants(Iterator& current, const Variant& data) noexcept;
+        MessageGetResult handleVariants(Iterator& current, Variant& data) noexcept;
 
         bool bInitialGet = true;
     };
@@ -597,8 +703,28 @@ else                                                                            
 
         void bus_get(DBusBusType type, Error& error) noexcept;
         void bus_get_private(DBusBusType type, Error& error) noexcept;
+        void bus_add_match(const char* rule, Error& error) const noexcept;
+        void bus_remove_match(const char* rule, Error& error) const noexcept;
+
+        [[nodiscard]] udbus_bool_t bus_register(Error& error) const noexcept;
+
+        [[nodiscard]] udbus_bool_t bus_set_unique_name(const char* unique_name) const noexcept;
+        [[nodiscard]] const char* bus_get_unique_name() const noexcept;
+
+        [[nodiscard]] unsigned long bus_get_unix_user(const char* name, Error& error) const noexcept;
+
+        // CAUTION: the returned string is heap-allocated by dbus-1 and must be released by the caller using
+        // dbus_free()
+        [[nodiscard]] char* bus_get_id(Error& error) const noexcept;
+
+        [[nodiscard]] udbus_bool_t get_is_connected() const noexcept;
 
         [[nodiscard]] int request_name(const char* name, unsigned int flags, Error& error) const noexcept;
+        [[nodiscard]] int release_name(const char* name, Error& error) const noexcept;
+
+        [[nodiscard]] udbus_bool_t bus_start_service_by_name(const char* name, dbus_uint32_t flags, dbus_uint32_t* reply, Error& error) const noexcept;
+
+        [[nodiscard]] udbus_bool_t bus_name_has_owner(const char* name, Error& error) const noexcept;
 
         [[nodiscard]] udbus_bool_t read_write(int timeout_milliseconds) const noexcept;
         [[nodiscard]] udbus_bool_t read_write_dispatch(int timeout_milliseconds) const noexcept;
@@ -619,6 +745,8 @@ else                                                                            
         udbus_bool_t send(Message& message, dbus_uint32_t* client_serial) const noexcept;
         udbus_bool_t send_with_reply(Message& message, PendingCall& pending_return, int timeout_milliseconds) const noexcept;
         Message send_with_reply_and_block(Message& message, int timeout_milliseconds, Error& error) const noexcept;
+
+        void set_exit_on_disconnect(dbus_bool_t exit_on_disconnect) const noexcept;
 
         ~Connection() noexcept;
     private:

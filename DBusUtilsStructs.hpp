@@ -14,23 +14,14 @@ namespace UDBus
     struct ContainerVariantTemplate;
 
     template<typename T, typename... T2>
+    class Type;
+
+    template<typename T, typename... T2>
     class Struct;
 
-    // These macros are needed because I couldn't find a clean way of creating a function that has
-    // the same body but supports getting both a Struct and a Type
-    #define DECLARE_TYPE_AND_STRUCT_ADDITIONAL(return_type, name, arg_name, additional_arg, body)   \
-    template<typename TT, typename... TT2>                                                          \
-    return_type name##Struct(UDBus::Struct<TT, TT2...>& arg_name, additional_arg) noexcept body     \
-                                                                                                    \
-    template<typename TT, typename... TT2>                                                          \
-    return_type name(UDBus::Type<TT, TT2...>& arg_name, additional_arg) noexcept body
-
-    #define DECLARE_TYPE_AND_STRUCT(return_type, name, arg_name, body)                              \
-    template<typename TT, typename... TT2>                                                          \
-    return_type name##Struct(UDBus::Struct<TT, TT2...>& arg_name) noexcept body                     \
-                                                                                                    \
-    template<typename TT, typename... TT2>                                                          \
-    return_type name(UDBus::Type<TT, TT2...>& arg_name) noexcept body
+    template<typename T>
+    concept IsTypeOrStruct = is_specialisation_of<Type, std::remove_cvref_t<T>>::value ||
+                             is_specialisation_of<Struct, std::remove_cvref_t<T>>::value;
 
     struct IgnoreType
     {
@@ -102,7 +93,7 @@ namespace UDBus
                 if (t.bShouldBeFreed || t.bIsOrigin)
                     bDestroyEverything = true;
 
-                destroy_iStruct(t, bWasInArrayOrMap, bDestroyEverything);
+                destroy_i(t, bWasInArrayOrMap, bDestroyEverything);
                 if (!bWasInArrayOrMap || (bDestroyEverything && !t.bIsOrigin))
                     delete &t;
 
@@ -149,16 +140,8 @@ namespace UDBus
                     delete &t;
         }
 
-        template<typename TT, typename ...TT2>
-        static void destroy_i(Type<TT, TT2...>& t, bool& bWasInArrayOrMap, bool& bDestroyEverything) noexcept
-        {
-            routeDestroy(*t.data, bWasInArrayOrMap, bDestroyEverything);
-            if (t.next() != nullptr)
-                destroy_i(*t.next(), bWasInArrayOrMap, bDestroyEverything);
-        }
-
-        template<typename TT, typename ...TT2>
-        static void destroy_iStruct(Struct<TT, TT2...>& t, bool& bWasInArrayOrMap, bool& bDestroyEverything) noexcept
+        template<IsTypeOrStruct TNode>
+        static void destroy_i(TNode& t, bool& bWasInArrayOrMap, bool& bDestroyEverything) noexcept
         {
             routeDestroy(*t.data, bWasInArrayOrMap, bDestroyEverything);
             if (t.next() != nullptr)

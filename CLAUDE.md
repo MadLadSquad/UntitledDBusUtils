@@ -58,7 +58,7 @@ The user describes the expected reply shape as a compile-time linked list of ref
 `udbus_bool_t` (`DBusUtilsTags.hpp` / `DBusUtils.cpp`) is a 4-byte `dbus_bool_t` wrapper with implicit `bool` conversion — use it everywhere a dbus boolean is expected.
 
 ### Metaprogramming helpers (`DBusUtilsMeta.hpp`, `DBusUtilsStructs.hpp`)
-- `DECLARE_TYPE_AND_STRUCT[_ADDITIONAL]` macros generate the same function body twice — once taking `Type<...>` and once taking `Struct<...>` — because there's no clean way to share one body across both. When you edit one of these bodies you're editing behaviour for both.
+- `IsTypeOrStruct<T>` concept restricts template parameters to `Type<...>` or `Struct<...>`, allowing single function implementations (e.g. `allocateArrayElements`, `handleMethodCallInternal`) to accept both types without code duplication or macros.
 - `is_specialisation_of<Base, T>`, `is_complete<T>` are the standard detection idioms used throughout the dispatch code.
 
 ## Conventions
