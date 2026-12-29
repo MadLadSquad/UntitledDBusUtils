@@ -12,6 +12,10 @@ UDBus::Error::operator DBusError*() noexcept
 
 void UDBus::Error::set(const char* name, const char* message) noexcept
 {
+    // dbus_set_error_const requires an unset error: it asserts on one that is already set, which aborts the
+    // process on a libdbus built with checks and silently keeps the first name and message on one without. Either
+    // way a second set() on the same Error was never usable, so release whatever is held before setting the new one.
+    free();
     dbus_set_error_const(&error, name, message);
 }
 

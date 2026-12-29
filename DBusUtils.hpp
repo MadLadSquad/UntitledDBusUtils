@@ -84,8 +84,8 @@ namespace UDBus
          * @param type - The type of the iterator
          * @param contained_signature - The type signature of the sub-iterator. May be nullptr
          * @param it - A reference to a sub-iterator. The sub-iterator can be default-initialised beforehand
-         * @param bInit - Whether to initialise the
-         *
+         * @param bInit - Whether to initialise this iterator against the message first. Only the outermost
+         * iterator needs it; a sub-iterator is already positioned by the container that opened it.
          */
         void setAppend(Message& message, int type, const char* contained_signature, Iterator& it, bool bInit) noexcept;
 
@@ -104,6 +104,8 @@ namespace UDBus
         bool append_basic(int type, const void* value) noexcept;
         bool append_fixed_array(int element_type, const void* value, int n_elements) noexcept;
 
+        // All three are a no-op on an iterator that has no sub-iterator, which is the state a default constructed
+        // one is in until setAppend or setGet gives it one.
         void close_container() noexcept;
         void abandon_container() noexcept;
         void abandon_container_if_open() noexcept;
@@ -119,6 +121,9 @@ namespace UDBus
 
         void recurse() noexcept;
 
+        // CAUTION: for the string-like types (STRING, OBJECT_PATH, SIGNATURE) this does not copy anything. It
+        // writes back a char* that points into the message's own buffer, so it stays valid only for as long as the
+        // message does. Copy it if it has to outlive the message.
         void get_basic(void* value) noexcept;
         int get_element_count() noexcept;
         void get_fixed_array(void* value, int* n_elements) noexcept;
@@ -156,6 +161,43 @@ namespace UDBus
         EndMessage
     };
 
+    // What went wrong while a message was being streamed, reported through MessageBuilder::getResult().
+    //
+    // Every one of these describes a message dbus-1 either refuses outright or aborts the process over, and it has
+    // no way to tell us so: dbus_message_iter_open_container asserts on a malformed contained signature, and reads
+    // a negative length out of an empty one. So the builder checks the stream itself and EndMessage drops a message
+    // that carries any of these rather than handing it over.
+    enum MessageAppendResult
+    {
+        APPEND_RESULT_SUCCESS,
+
+        // BeginArray closed straight into EndArray. dbus-1 takes an array's element type from the contained
+        // signature, which is composed from the first element, so an empty array leaves nothing to compose it from.
+        // Use appendEmptyArray, which is given the element type directly.
+        APPEND_RESULT_EMPTY_ARRAY,
+
+        // "()" is not a type. A struct needs at least one field.
+        APPEND_RESULT_EMPTY_STRUCT,
+
+        // A variant holds exactly one complete type, a dict entry exactly two.
+        APPEND_RESULT_INVALID_VARIANT_FIELD_COUNT,
+        APPEND_RESULT_INVALID_DICT_ENTRY_FIELD_COUNT,
+
+        // Dict entries are only legal as the element type of an array.
+        APPEND_RESULT_DICT_ENTRY_OUTSIDE_ARRAY,
+
+        // An End* that does not match the container it closes, e.g. EndStruct closing a BeginArray.
+        APPEND_RESULT_MISMATCHED_CONTAINER,
+
+        // EndMessage arrived with a container still open.
+        APPEND_RESULT_UNCLOSED_CONTAINER,
+
+        // The composed contained signature is not a single complete type dbus-1 accepts. Since it is built out of
+        // signatures the builder wrote itself, this means a shape it cannot express — most plausibly one past the
+        // 255 byte signature cap — rather than bad text from the caller.
+        APPEND_RESULT_INVALID_CONTAINED_SIGNATURE,
+    };
+
     class MessageBuilder
     {
     public:
@@ -174,14 +216,35 @@ namespace UDBus
         // would replay the previous message's node tree on the next EndMessage and duplicate its contents.
         void setMessage(Message& msg) noexcept;
 
-        // Discards everything streamed so far, returning the builder to its freshly constructed state. The message
-        // the builder points at is left alone.
+        // Discards everything streamed so far, returning the builder to its freshly constructed state, result
+        // included. The message the builder points at is left alone.
         void reset() noexcept;
+
+        // The first thing that went wrong while streaming, or APPEND_RESULT_SUCCESS. EndMessage refuses to send a
+        // message whose stream failed validation, and deliberately leaves the result set afterwards so it can be
+        // read: it is sticky until reset() or setMessage() clears it, so a builder that is re-used without either
+        // will go on refusing. Checking it after EndMessage is the only way to learn that nothing was sent.
+        [[nodiscard]] MessageAppendResult getResult() const noexcept;
+
+        // Streams an array with no elements. The element type cannot be derived from elements that are not there,
+        // so it is given here instead, as one complete type: "s" for as, "{sv}" for a{sv}, "(ii)" for a(ii).
+        // Streaming BeginArray straight into EndArray fails for exactly this reason.
+        MessageBuilder& appendEmptyArray(const char* containedSignature) noexcept;
 
         template<typename T>
         MessageBuilder& operator<<(const T& t) noexcept
         {
             return append(t);
+        }
+
+        // A string literal deduces T as char[N] in the overload below, and there is no Tag for an array of char, so
+        // the reference to Tag<T>::TypeString in it fails to compile rather than doing the obvious thing. Decay the
+        // array here and let the const char* overload take it. Binding through a const reference also picks up
+        // non-const char buffers, so both spellings land in the same place.
+        template<size_t N>
+        MessageBuilder& append(const char (&t)[N]) noexcept
+        {
+            return append(static_cast<const char*>(t));
         }
 
         template<typename T>
@@ -265,6 +328,19 @@ namespace UDBus
         void closeContainers() const noexcept;
         void endStructure() noexcept;
 
+        // Shared tail of every End* manipulator: rejects one that closes a different kind of container than it
+        // opened, then hands over to endStructure. An End* with nothing open at all stays silently ignored, as it
+        // always was — the message it produces is correct, so failing it now would reject streams that work today.
+        void endContainer(const char* expected) noexcept;
+
+        // Records the first failure and keeps it. Later ones are consequences of it far more often than they are
+        // separate mistakes, and the first is the one that points at the line the caller has to fix.
+        void fail(MessageAppendResult r) noexcept;
+
+        // Empties the node tree without touching the result, so that EndMessage can retire a spent tree and still
+        // leave the caller something to read.
+        void resetTree() noexcept;
+
         struct AppendNode
         {
             std::vector<AppendNode> children{};
@@ -274,16 +350,31 @@ namespace UDBus
             bool bIgnore = false;
         };
 
-        // Files a finished append event, either as a node of the tree when a container is open or by running it
-        // immediately at the root, where there is nothing left to defer it for.
+        // Files a finished append event as a node of the tree. Nothing is ever appended eagerly, not even at the
+        // root with no container open, so that the message comes out in streaming order. See the call site.
         void pushEvent(std::function<void(AppendNode&)> f, const char* signature) const noexcept;
 
         static void sendMessage(AppendNode& node) noexcept;
+
+        // Writes one node's complete type onto signature. A container that carries its own contained signature —
+        // an array or a variant — contributes only that, never a second walk of its children.
         static void getSignature(AppendNode& node, std::string& signature) noexcept;
+
+        // Composes the single complete type an array or variant hands to dbus_message_iter_open_container and parks
+        // it in the node's innerSignature for the deferred event to read, then validates it.
+        void composeContained(AppendNode& container) noexcept;
+
+        // Whether dbus-1 reads signature as exactly one complete type. Also where the 255 byte cap is caught.
+        static bool validateSingle(const std::string& signature) noexcept;
+
+        // How many values a container actually holds, ignoring the close-container sentinel endStructure files
+        // alongside them.
+        static size_t fieldCount(const AppendNode& container) noexcept;
 
         AppendNode node{};
         std::stack<AppendNode*> nodeStack;
         size_t layerDepth = 0;
+        MessageAppendResult result = APPEND_RESULT_SUCCESS;
     };
     template<> MessageBuilder& MessageBuilder::append<MessageManipulators>(const MessageManipulators& op) noexcept;
 
@@ -310,6 +401,12 @@ namespace UDBus
     //
     // Any functions with a postfix of "_raw" or "_1" are named so due to C++ rules on function overloading.
     // So-called "raw functions" simply take a raw libdbus-1 type, instead of our custom type.
+    //
+    // LIFETIME OF READ STRINGS: nothing on the get path copies string data. A char* or const char* filled in by
+    // handleMessage, handleMethodCall or handleSignal — including one used as a map key — points into this
+    // message's own buffer. The destructor unrefs the message and every one of those pointers dangles with it, so
+    // a schema that outlives the message it was filled from has to copy them out first. This is also why the tree
+    // that UDBUS_FREE_TYPE walks never frees a string: it does not own one.
     class Message
     {
     public:
@@ -493,6 +590,15 @@ namespace UDBus
                 if (!variantStack.empty() && variantStack.back() != nullptr)
                     *t.data = *variantStack.back();
             }
+            else if constexpr (std::is_same_v<IgnoreType, TT>)
+            {
+                // Nothing is ever read out of a placeholder — routeType skips both of them — so every element can
+                // share the one static instead of owning a byte of its own. That also keeps routeDestroy's rule
+                // that these are never deleted true without leaking anything.
+                t.data = &ignore();
+            }
+            else if constexpr (std::is_same_v<BumpType, TT>)
+                t.data = &bump();
             else
                 t.data = new TT{};
 
@@ -513,6 +619,14 @@ namespace UDBus
             {
                 if (bPopVariant)
                 {
+                    // The variant to parse with is the one associateWithVariant pushed for the enclosing container.
+                    // A container of plain Variants never goes through associateWithVariant and so never pushes
+                    // anything, which left back() reading off an empty deque. There is nothing to fall back on
+                    // either: elements are default constructed by allocateArrayElements, so t only ever carries the
+                    // do-nothing parse that would drop the field without a word. Say so instead.
+                    if (variantStack.empty() || variantStack.back() == nullptr)
+                        return RESULT_INVALID_VARIANT_PARSING;
+
                     CHECK_SUCCESS(handleVariants(it, *variantStack.back()));
                     // Don't forget that variant templates just store a template so we have to make a copy every time
                     // if we want our data to persist
@@ -659,17 +773,23 @@ else                                                                            
                 setupContainer(current);
                 auto& nit = iteratorStack.back();
 
-                const auto& el = t.emplace();
+                // Read the key into a local first. Inserting a default constructed entry and then writing the real
+                // key into it through the pair's const first member files the node under whatever the default key
+                // compared or hashed as, and nothing re-files it afterwards: the map keeps every pair, in an order
+                // its own comparator disagrees with, and find() misses all of them.
+                typename TT::key_type key{};
                 if constexpr (is_complete<Tag<typename TT::key_type>>{} && !is_array_type<typename TT::key_type>)
                 {
-                    // Keep the C-style cast because the C++ solution requires 2 lines worth of casts to compile without issues
-                    CHECK_SUCCESS(handleBasicType<typename TT::key_type>(nit, nit.get_arg_type(), (void*)&el.first->first));
+                    CHECK_SUCCESS(handleBasicType<typename TT::key_type>(nit, nit.get_arg_type(), &key));
                 }
                 else
                     return RESULT_INVALID_DICTIONARY_KEY;
 
                 nit.next(); // Move to the value
 
+                // Now that the key is known the entry can be placed properly, and the value filled in afterwards
+                // through the iterator, which stays valid because the key is never touched again.
+                const auto el = t.emplace(typename TT::value_type{ key, typename TT::mapped_type{} });
                 HANDLE_CONTAINER_VARIANT_TEMPLATES(el.first->second, nit, nit.get_arg_type(), true, true);
 
                 endContainer();

@@ -66,7 +66,6 @@ void UDBus::Message::new_1(const int messageType) noexcept
 
 void UDBus::Message::new_method_return(UDBus::Message& method_call) noexcept
 {
-    ;
     auto* tmp = dbus_message_new_method_return(*method_call.getMessagePointer());
     unref();
     message = tmp;

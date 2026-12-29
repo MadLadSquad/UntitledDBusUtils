@@ -42,28 +42,12 @@ namespace UDBus
 // Simplifies the code a bit
 #define UDBUS_FREE_TYPE(x) decltype(x)::destroy(x)
 
-    // The Type compile-time tree which is used to build the schema
-    template<typename T, typename... T2>
-    class Type
+    // The bookkeeping that frees a schema tree. It lives here rather than inside Type because UDBUS_FREE_TYPE
+    // resolves destroy through decltype(x), so whichever specialisation does not declare it simply fails to
+    // compile — which is what used to happen to the single-field Type<T>. Both specialisations inherit it, and so
+    // does every Struct through them.
+    struct TypeDestroy
     {
-    public:
-        Type() noexcept = default;
-        Type(T& t, T2&... args) noexcept
-        {
-            init(t, args...);
-        }
-
-        void init(T& t, T2&... args) noexcept
-        {
-            data = &t;
-            n = Type<T2...>(args...);
-        }
-
-        Type<T2...>* next() noexcept
-        {
-            return &n;
-        }
-
         template<typename TT, typename... TT2>
         static void destroy(Type<TT, TT2...>& t) noexcept
         {
@@ -80,11 +64,18 @@ namespace UDBus
             routeDestroy(t, bWasInArrayOrMap, bDestroyEverything);
         }
 
-        T* data = nullptr;
-        Type<T2...> n{};
-    private:
+    protected:
+        // Only two things ever reach routeDestroy, and only one of them may be deleted.
+        //
+        // A *field* is what allocateArrayElements handed out with new, one per slot of a schema node it built for
+        // an element. Those are ours to free. An *element* is a value sitting in the buffer of the array or map
+        // being walked; the container allocated it and the container's own clear() disposes of it, so deleting it
+        // here frees an interior pointer. bIsContainerElement is the only thing that tells the two apart:
+        // bWasInArrayOrMap cannot, because it is equally true for a field of a struct that happens to live inside a
+        // container, which very much does need freeing.
         template<typename TT>
-        static void routeDestroy(TT& t, bool& bWasInArrayOrMap, bool& bDestroyEverything) noexcept
+        static void routeDestroy(TT& t, bool& bWasInArrayOrMap, bool& bDestroyEverything,
+                                 const bool bIsContainerElement = false) noexcept
         {
             const bool bParentIsArrayOrMap = bWasInArrayOrMap;
             const bool bParentShouldDestroyEverything = bDestroyEverything;
@@ -94,7 +85,7 @@ namespace UDBus
                     bDestroyEverything = true;
 
                 destroy_i(t, bWasInArrayOrMap, bDestroyEverything);
-                if (!bWasInArrayOrMap || (bDestroyEverything && !t.bIsOrigin))
+                if (!bIsContainerElement && (!bWasInArrayOrMap || bDestroyEverything))
                     delete &t;
 
                 if (!bParentShouldDestroyEverything)
@@ -102,11 +93,13 @@ namespace UDBus
             }
             else if constexpr (std::is_same_v<Variant, TT>)
             {
-                if (!bWasInArrayOrMap || bDestroyEverything)
+                if (!bIsContainerElement && (!bWasInArrayOrMap || bDestroyEverything))
                     delete &t;
             }
             else if constexpr (is_specialisation_of<ContainerVariantTemplate, TT>{})
             {
+                // A ContainerVariantTemplate is never an element: allocateArrayElements rejects one at compile time,
+                // and the container loops below unwrap it before they recurse.
                 delete t.v;
                 if (!bWasInArrayOrMap || bDestroyEverything)
                     delete &t;
@@ -115,42 +108,77 @@ namespace UDBus
             {
                 bWasInArrayOrMap = true;
                 for (auto& a : t)
-                    routeDestroy(a, bWasInArrayOrMap, bDestroyEverything);
+                    routeDestroy(a, bWasInArrayOrMap, bDestroyEverything, true);
                 t.clear();
                 if (!bParentIsArrayOrMap)
                     bWasInArrayOrMap = false;
 
-                if (bDestroyEverything)
+                if (!bIsContainerElement && bDestroyEverything)
                     delete &t;
             }
             else if constexpr (is_map_type<TT>)
             {
                 bWasInArrayOrMap = true;
                 for (auto& [key, val] : t)
-                    routeDestroy(val, bWasInArrayOrMap, bDestroyEverything);
+                    routeDestroy(val, bWasInArrayOrMap, bDestroyEverything, true);
                 t.clear();
                 if (!bParentIsArrayOrMap)
                     bWasInArrayOrMap = false;
 
-                if (bDestroyEverything)
+                if (!bIsContainerElement && bDestroyEverything)
                     delete &t;
             }
-            else if constexpr (!std::is_same_v<IgnoreType, TT> || !std::is_same_v<BumpType, TT>)
-                if (bDestroyEverything)
+            // The placeholders are the one thing that is never allocated per field: allocateArrayElements points
+            // every one of them at the single static behind ignore() or bump(), because neither carries data worth
+            // giving an element its own copy of. The condition here used to be an ||, which no TT can fail, so the
+            // whole guard did nothing and the statics were fair game for delete.
+            else if constexpr (!std::is_same_v<IgnoreType, TT> && !std::is_same_v<BumpType, TT>)
+                if (!bIsContainerElement && bDestroyEverything)
                     delete &t;
         }
 
         template<IsTypeOrStruct TNode>
         static void destroy_i(TNode& t, bool& bWasInArrayOrMap, bool& bDestroyEverything) noexcept
         {
+            // Fields, never elements
             routeDestroy(*t.data, bWasInArrayOrMap, bDestroyEverything);
             if (t.next() != nullptr)
                 destroy_i(*t.next(), bWasInArrayOrMap, bDestroyEverything);
         }
     };
 
+    // The Type compile-time tree which is used to build the schema
+    template<typename T, typename... T2>
+    class Type : public TypeDestroy
+    {
+    public:
+        Type() noexcept = default;
+        Type(T& t, T2&... args) noexcept
+        {
+            init(t, args...);
+        }
+
+        // Initialise the tail in place rather than building a Type<T2...> from args and copy-assigning it over n.
+        // That temporary would construct its own tail, which constructs its own tail, and the assignment then
+        // copies the whole chain back down: quadratic in the field count, and every node built twice, to end up
+        // storing the same pointers this walk writes directly.
+        void init(T& t, T2&... args) noexcept
+        {
+            data = &t;
+            n.init(args...);
+        }
+
+        Type<T2...>* next() noexcept
+        {
+            return &n;
+        }
+
+        T* data = nullptr;
+        Type<T2...> n{};
+    };
+
     template<typename T>
-    class Type<T>
+    class Type<T> : public TypeDestroy
     {
     public:
         Type() noexcept = default;
