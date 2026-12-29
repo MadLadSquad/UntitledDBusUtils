@@ -58,13 +58,21 @@ void UDBus::Iterator::close_container() noexcept
     iteratorType = EMPTY;
 }
 
+// These three reach through inner, which is only set once a container has been opened or a sub-iterator handed in.
+// An Iterator that never got one is the common case for anyone driving the low level API by hand, and dereferencing
+// a null inner to form the argument crashes before dbus-1 ever sees the call. There is nothing to abandon or recurse
+// into without a sub-iterator, so the guarded case is a no-op, exactly as it already is in close_container.
 void UDBus::Iterator::abandon_container() noexcept
 {
+    if (inner == nullptr)
+        return;
     dbus_message_iter_abandon_container(&iterator, &inner->iterator);
 }
 
 void UDBus::Iterator::abandon_container_if_open() noexcept
 {
+    if (inner == nullptr)
+        return;
     dbus_message_iter_abandon_container_if_open(&iterator, &inner->iterator);
 }
 
@@ -105,6 +113,8 @@ int UDBus::Iterator::get_element_type() noexcept
 
 void UDBus::Iterator::recurse() noexcept
 {
+    if (inner == nullptr)
+        return;
     dbus_message_iter_recurse(&iterator, &inner->iterator);
 }
 
@@ -123,12 +133,14 @@ void UDBus::Iterator::get_fixed_array(void* value, int* n_elements) noexcept
     dbus_message_iter_get_fixed_array(&iterator, value, n_elements);
 }
 
-void UDBus::Iterator::setGet(UDBus::Message& message, Iterator* it, const bool bInit) noexcept
+bool UDBus::Iterator::setGet(UDBus::Message& message, Iterator* it, const bool bInit) noexcept
 {
     iteratorType = GET_ITERATOR;
     inner = it;
     if (bInit)
-        dbus_message_iter_init(message, &iterator);
-    else if (it != nullptr)
+        // Returns FALSE when the message has no arguments, in which case the iterator is not initialised at all
+        return dbus_message_iter_init(message, &iterator);
+    if (it != nullptr)
         recurse();
+    return true;
 }
